@@ -49,7 +49,16 @@ function scoreSchemeClient(userProfile, scheme) {
     breakdown.push({ criterion: 'BPL Status', met, detail: met ? 'BPL card holder qualifies' : 'BPL card preferred' });
   }
 
-  return { confidence: maxScore > 0 ? Math.round((score / maxScore) * 100) : 65, breakdown };
+  const eligibilityReasons = [];
+  if (userProfile?.occupation && userProfile.occupation === "Farmer" && scheme.category === "agriculture") eligibilityReasons.push("✅ Occupation matches (Farmer)");
+  if (userProfile?.income_range && ["<1L", "1-3L"].includes(userProfile.income_range) && scheme.name.toLowerCase().includes("bpl")) eligibilityReasons.push("✅ Income qualifies");
+  if (userProfile?.is_bpl) eligibilityReasons.push("✅ BPL status qualifies");
+  if (userProfile?.gender === "Female" && ["women", "Girl Child"].includes(scheme.category)) eligibilityReasons.push("✅ Gender matches (women's scheme)");
+  if (scheme.state && scheme.state.toLowerCase() === "central") eligibilityReasons.push("✅ Central scheme — all states eligible");
+  else if (userProfile?.state && scheme.state === userProfile.state) eligibilityReasons.push(`✅ State matches (${scheme.state})`);
+  if(eligibilityReasons.length === 0) eligibilityReasons.push("ℹ️ Generalized match based on your basic profile");
+
+  return { confidence: maxScore > 0 ? Math.round((score / maxScore) * 100) : 65, breakdown, eligibilityReasons };
 }
 
 export default function SchemeDetail() {
@@ -120,7 +129,19 @@ export default function SchemeDetail() {
       {/* Header Card */}
       <div style={{ background: '#fff', borderRadius: 20, padding: '24px 20px', marginBottom: 16, border: '1px solid #e5e7eb', boxShadow: '0 2px 8px rgba(0,0,0,0.06)' }}>
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
-          <ConfidenceRing percent={eligibility.confidence} size={90} />
+          <div>
+            <ConfidenceRing percent={eligibility.confidence} size={90} />
+            {eligibility.eligibilityReasons?.length > 0 && (
+              <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <p style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: 0.5, textAlign: 'center' }}>
+                  Why this score
+                </p>
+                {eligibility.eligibilityReasons.map((r, i) => (
+                  <p key={i} style={{ fontSize: 11, color: r.includes('✅') ? '#3B6D11' : '#374151', textAlign: 'center', lineHeight: 1.2 }}>{r}</p>
+                ))}
+              </div>
+            )}
+          </div>
           <div style={{ flex: 1 }}>
             <h1 style={{ fontSize: 'clamp(16px, 3vw, 22px)', fontWeight: 700, color: '#1a1a1a', marginBottom: 8, lineHeight: 1.3 }}>
               {getName(scheme)}

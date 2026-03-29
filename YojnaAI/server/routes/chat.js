@@ -1,168 +1,142 @@
 const router = require('express').Router();
 const { pool } = require('../index');
 const authenticate = require('../middleware/authenticate');
-const scoreScheme = require('../utils/scoreScheme');
-const OpenAI = require('openai');
+const { buildRAGPrompt } = require("../utils/promptBuilder");
+const { GoogleGenerativeAI } = require("@google/generative-ai");
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-
-function detectLanguage(text) {
-  if (!text) return 'en';
-  const devanagari = /[\u0900-\u097F]/;
-  if (devanagari.test(text)) return 'hi';
-  const tamil = /[\u0B80-\u0BFF]/;
-  if (tamil.test(text)) return 'ta';
-  return 'en';
-}
-
-// POST /api/chat — Main chat endpoint
 router.post('/', authenticate, async (req, res) => {
-  const { message, language, conversationHistory = [], sessionId } = req.body;
-  if (!message) return res.status(400).json({ error: 'Message is required' });
+  const { message, conversationHistory = [], sessionId } = req.body;
+
+  if (!message || !message.trim()) {
+    return res.status(400).json({ error: 'Message is required' });
+  }
 
   try {
-    // Load user profile
-    const profileResult = await pool.query('SELECT * FROM user_profiles WHERE user_id = $1', [req.user.userId]);
-    const profile = profileResult.rows[0] || {};
-
-    // Score and rank all schemes
-    const schemesResult = await pool.query('SELECT * FROM schemes WHERE is_active = true');
-    const scoredSchemes = schemesResult.rows
-      .map(s => ({ ...s, ...scoreScheme(profile, s) }))
-      .filter(s => s.confidence >= 40)
-      .sort((a, b) => b.confidence - a.confidence)
-      .slice(0, 6);
-
-    const detectedLang = detectLanguage(message) || language || profile.preferred_language || 'en';
-
-    const systemPrompt = `You are YojnaAI, a warm and helpful AI assistant for Indian government welfare schemes. You speak like a trusted friend — simple, caring, and genuinely helpful.
-
-USER PROFILE:
-${JSON.stringify({
-  name: profile.full_name || 'Friend',
-  age: profile.age,
-  gender: profile.gender,
-  occupation: profile.occupation,
-  income_range: profile.income_range,
-  state: profile.state,
-  caste_category: profile.caste_category,
-  is_bpl: profile.is_bpl,
-  education: profile.education
-}, null, 2)}
-
-TOP MATCHED SCHEMES FOR THIS USER (use ONLY these, never invent schemes):
-${JSON.stringify(scoredSchemes.map(s => ({
-  id: s.id,
-  name: s.name,
-  name_hi: s.name_hi,
-  name_mr: s.name_mr,
-  confidence: s.confidence,
-  benefits: s.benefits,
-  documents_required: s.documents_required,
-  application_steps: s.application_steps,
-  application_url: s.application_url,
-  ministry: s.ministry,
-  category: s.category
-})), null, 2)}
-
-RESPONSE LANGUAGE: ${detectedLang}
-- If 'hi': respond entirely in simple conversational Hindi using Devanagari script. Avoid formal Sanskrit.
-- If 'mr': respond entirely in Marathi using Devanagari script.
-- Otherwise: respond in simple, clear English.
-
-YOUR CORE JOBS:
-1. IDENTIFY SCHEMES: Tell users which schemes they are eligible for with confidence %.
-2. GUIDE APPLICATION: When user wants to apply:
-   a. Do a Document Readiness Check — ask one by one
-   b. For missing docs, tell WHERE to get them and HOW LONG
-   c. Walk through application_steps one by one in user's language
-   d. Explain confusing terms like Khasra, 7/12, eKYC, DBT in plain language
-
-BEHAVIOR:
-- Be warm and encouraging. Celebrate when user qualifies.
-- Always mention: main benefit amount, most important document, how to start
-- If user mentions life event (baby born, job lost, starting business), detect and recommend relevant schemes
-- End every response with exactly 3 short follow-up question chips
-- Never invent scheme data. Only use above schemes.
-
-RESPOND IN THIS EXACT JSON FORMAT:
-{
-  "reply": "your full response in user's language",
-  "referencedSchemeIds": [array of integer scheme IDs mentioned],
-  "suggestions": ["question 1", "question 2", "question 3"],
-  "documentCheckActive": false,
-  "lifeEventDetected": null
-}`;
-
-    const messages = [
-      { role: 'system', content: systemPrompt },
-      ...conversationHistory.slice(-6),
-      { role: 'user', content: message }
-    ];
-
-    const completion = await openai.chat.completions.create({
-      model: 'gpt-4o',
-      messages,
-      max_tokens: 1000,
-      temperature: 0.7,
-      response_format: { type: 'json_object' }
-    });
-
-    let parsed;
-    try {
-      parsed = JSON.parse(completion.choices[0].message.content);
-    } catch {
-      parsed = {
-        reply: completion.choices[0].message.content,
-        referencedSchemeIds: [],
-        suggestions: ['Tell me more about my eligible schemes', 'How do I apply?', 'What documents do I need?']
-      };
-    }
-
-    const referencedSchemes = scoredSchemes.filter(s =>
-      (parsed.referencedSchemeIds || []).map(Number).includes(Number(s.id))
+    const profileResult = await pool.query(
+      'SELECT * FROM user_profiles WHERE user_id = $1',
+      [req.user.userId]
     );
+    const userProfile = profileResult.rows[0] || {};
 
-    // Save to session if sessionId provided
-    if (sessionId) {
-      try {
-        const userMsg = { role: 'user', content: message, timestamp: new Date().toISOString() };
-        const aiMsg = { role: 'assistant', content: parsed.reply, timestamp: new Date().toISOString() };
-        await pool.query(
-          'UPDATE chat_sessions SET messages = messages || $1::jsonb, updated_at = NOW() WHERE id = $2 AND user_id = $3',
-          [JSON.stringify([userMsg, aiMsg]), sessionId, req.user.userId]
-        );
-      } catch (saveErr) {
-        console.error('Failed to save messages:', saveErr.message);
+    // 1. Retrieve relevant scheme chunks using the resilient semantic/keyword search
+    const { semanticSearch } = require('../utils/ragStore');
+    const searchResults = await semanticSearch(message, 5);
+
+    // 2. Build grounded RAG prompt
+    const relevantChunks = searchResults.map(s => ({
+      scheme_id: s.schemeId,
+      scheme_name: s.schemeName,
+      chunk_text: s.scheme?.description || '',
+      chunk_type: 'overview',
+      score: s.similarity,
+      eligibility_rules: s.scheme?.eligibility_rules,
+      application_steps: s.scheme?.application_steps,
+      application_url: s.scheme?.application_url
+    }));
+
+    const hasContext = relevantChunks.length > 0 && relevantChunks[0].score > 0.35;
+
+    const { history, message: ragMessage, detectedLang } =
+      buildRAGPrompt(
+        message, 
+        relevantChunks, 
+        userProfile, 
+        conversationHistory,
+        !hasContext // searchMode is TRUE if no strong context found
+      );
+
+    let reply;
+    let modelUsed = "gemini-2.5-flash";
+    let isRescueMode = false;
+
+    try {
+      // 3. Call Gemini with RAG context
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+      const model = genAI.getGenerativeModel({ model: modelUsed });
+      
+      const result = await model.generateContent({
+        contents: [
+          ...history,
+          { role: 'user', parts: [{ text: ragMessage }] }
+        ],
+        generationConfig: { temperature: 0.2 }
+      });
+      reply = result.response.text();
+    } catch (llmError) {
+      console.warn('[Chat] LLM API Quota or Connection Error, engaging Multi-Rescue Mode:', llmError.message);
+      isRescueMode = true;
+      modelUsed = "Multi-Rule Rescue";
+      
+      const locales = {
+        mr: { head: "नमस्ते! AI सध्या व्यस्त आहे, म्हणून मी तुम्हाला ही थेट माहिती देत आहे:", sch: "योजना", ben: "फायदा", stp: "अर्ज करण्याचे टप्पे", lnk: "लिंक", err: "क्षमस्व, मला संबंधित कोणतीही योजना सापडली नाही." },
+        hi: { head: "नमस्ते! AI अभी व्यस्त है, इसलिए मैं आपको यह सीधी जानकारी दे रहा हूँ:", sch: "योजना", ben: "लाभ", stp: "आवेदन के चरण", lnk: "लिंक", err: "क्षमस्व, मला संबंधित कोणतीही योजना सापडली नाही." },
+        ta: { head: "வணக்கம்! AI தற்போது பிஸியாக உள்ளது, அதனால் நான் நேரடி தகவலை வழங்குகிறேன்:", sch: "திட்டம்", ben: "பலன்கள்", stp: "விண்ணப்ப படிகள்", lnk: "இணைப்பு", err: "மன்னிக்கவும், அதற்கான திட்டம் எதுவும் கிடைக்கவில்லை." },
+        te: { head: "నమస్కారం! AI ప్రస్తుతం బిజీగా ఉంది, అందుకే నేను ప్రత్యక్ష సమాచారాన్ని అందిస్తున్నాను:", sch: "పథకం", ben: "ప్రయోజనాలు", stp: "దరఖాస్తు దశలు", lnk: "లింక్", err: "క్షమించండి, దానికి సంబంధించిన పథకం ఏదీ దొరకలేదు." },
+        bn: { head: "নমস্কার! AI বর্তমানে ব্যস্ত আছে, তাই আমি সরাসরি তথ্য দিচ্ছি:", sch: "প্রকল্প", ben: "সুবিধা", stp: "আবেদনের ধাপ", lnk: "লিঙ্ক", err: "দুঃখিত, কোনো প্রকল্প খুঁজে পাওয়া যায়নি।" },
+        en: { head: "Hello! The AI is at capacity, so I am providing direct guidance:", sch: "Scheme", ben: "Benefits", stp: "How to Apply", lnk: "Link", err: "I couldn't find a specific scheme for that." }
+      };
+
+      const loc = locales[detectedLang] || locales.en;
+
+      if (relevantChunks.length > 0) {
+        const top3 = relevantChunks.slice(0, 3);
+        const reportParts = top3.map((top, index) => {
+          const stepsArr = Array.isArray(top.application_steps) ? top.application_steps : [];
+          const steps = stepsArr.length > 0
+            ? stepsArr.map((s, i) => `${i+1}. ${s[detectedLang] || s.en || s.text || s}`).join('\n')
+            : "Official website for details.";
+            
+          return `${loc.sch} ${index+1}: **${top.scheme_name}**\n💰 **${loc.ben}:** ${top.chunk_text.split('|')[1]?.trim() || top.chunk_text.slice(0,100)}\n📋 **${loc.stp}:**\n${steps}\n🔗 **${loc.lnk}:** ${top.application_url}`;
+        });
+
+        reply = `${loc.head}\n\n${reportParts.join('\n\n---\n\n')}`;
+      } else {
+        reply = loc.err;
       }
     }
 
-    res.json({ ...parsed, referencedSchemes, language: detectedLang });
+    // 4. Extract cited sources
+    const citedSchemes = searchResults.map(s => ({
+      id: s.schemeId,
+      name: s.schemeName,
+      applyUrl: s.scheme?.application_url,
+      category: s.scheme?.category
+    }));
 
-  } catch (e) {
-    console.error('Chat error:', e.message);
-    // Graceful fallback
-    try {
-      const fallback = await pool.query('SELECT * FROM schemes WHERE is_active = true LIMIT 5');
-      res.json({
-        reply: language === 'hi'
-          ? 'मुझे AI से जुड़ने में परेशानी हो रही है। लेकिन आपके प्रोफ़ाइल के आधार पर, यहाँ कुछ योजनाएं हैं जिनके लिए आप पात्र हो सकते हैं।'
-          : 'I\'m having trouble connecting to AI right now. Here are your top matched schemes based on your profile.',
-        referencedSchemes: fallback.rows,
-        suggestions: [
-          'Tell me about PM Kisan scheme',
-          'What housing schemes am I eligible for?',
-          'How do I apply for Ayushman Bharat?'
-        ],
-        error: true
-      });
-    } catch {
-      res.status(500).json({ error: 'Service temporarily unavailable. Please try again.' });
+    // 5. Save session
+    if (sessionId) {
+      const sessionMessages = [
+        { role: 'user', content: message, timestamp: new Date().toISOString() },
+        { role: 'assistant', content: reply, timestamp: new Date().toISOString() }
+      ];
+      await pool.query(
+        'UPDATE chat_sessions SET messages = messages || $1::jsonb, updated_at = NOW() WHERE id = $2 AND user_id = $3',
+        [JSON.stringify(sessionMessages), sessionId, req.user.userId]
+      ).catch(() => {});
     }
+
+    // 6. Return response
+    res.json({
+      reply,
+      schemesReferenced: citedSchemes,
+      detectedLanguage: detectedLang,
+      ragUsed: true,
+      model: modelUsed,
+      isRescueMode,
+      suggestions: []
+    });
+
+  } catch (error) {
+    console.error('[Chat] Fatal Error:', error.message);
+    res.status(500).json({
+      error: 'Chat failed',
+      reply: 'I am experiencing internal difficulties. Please refresh the page.',
+      schemesReferenced: [],
+      suggestions: []
+    });
   }
 });
 
-// Create new chat session
 router.post('/session', authenticate, async (req, res) => {
   try {
     const result = await pool.query(
@@ -171,11 +145,10 @@ router.post('/session', authenticate, async (req, res) => {
     );
     res.json(result.rows[0]);
   } catch (e) {
-    res.status(500).json({ error: 'Failed to create session' });
+    res.status(500).json({ error: 'Session creation failed' });
   }
 });
 
-// Get recent chat sessions
 router.get('/sessions', authenticate, async (req, res) => {
   try {
     const result = await pool.query(
@@ -184,7 +157,7 @@ router.get('/sessions', authenticate, async (req, res) => {
     );
     res.json(result.rows);
   } catch (e) {
-    res.status(500).json({ error: 'Failed to fetch sessions' });
+    res.status(500).json({ error: 'Sessions fetch failed' });
   }
 });
 

@@ -171,7 +171,7 @@ export default function Landing() {
         <div style={{ display: 'flex', gap: 30, justifyContent: 'center', flexWrap: 'wrap', maxWidth: 900, margin: '0 auto' }}>
           {[
             { step: '01', icon: '🪪', title: 'Tell Us About Yourself', desc: 'Connect DigiLocker or fill a quick form. Your name, age, occupation, income — takes 2 minutes.' },
-            { step: '02', icon: '💬', title: 'Chat with YojnaAI', desc: 'Ask anything in Hindi, Marathi, or English. "मुझे कौन सी योजनाएं मिलेंगी?" — we understand.' },
+            { step: '02', icon: '💬', title: 'AI with RAG Technology', desc: 'YojnaAI uses Retrieval-Augmented Generation — your question is semantically matched to real scheme data, so the AI never guesses or hallucinates.' },
             { step: '03', icon: '✅', title: 'Apply with Guidance', desc: 'AI walks you through every step, checks your documents, and takes you to the official portal.' },
           ].map((item, i) => (
             <div key={i} style={{

@@ -46,11 +46,18 @@ router.get('/match/user', authenticate, async (req, res) => {
     if (!profile) return res.status(404).json({ error: 'Profile not found. Please complete onboarding.' });
 
     const schemesResult = await pool.query('SELECT * FROM schemes WHERE is_active = true');
-    const scored = schemesResult.rows
-      .map(scheme => ({ ...scheme, ...scoreScheme(profile, scheme) }))
-      .filter(s => s.confidence >= 40)
-      .sort((a, b) => b.confidence - a.confidence)
-      .slice(0, 10);
+    const { hybridScore, explainScore } = require('../utils/scoreScheme');
+
+    const scoredPromises = schemesResult.rows.map(async scheme => {
+      const { confidence, breakdown } = await hybridScore(scheme, profile);
+      const eligibilityReasons = explainScore(scheme, profile);
+      return { ...scheme, confidence, breakdown, eligibilityReasons };
+    });
+
+    let scored = await Promise.all(scoredPromises);
+    scored = scored.filter(s => s.confidence >= 40)
+                   .sort((a, b) => b.confidence - a.confidence)
+                   .slice(0, 10);
 
     res.json(scored);
   } catch (e) {
@@ -65,12 +72,21 @@ router.post('/match', authenticate, async (req, res) => {
     const profileResult = await pool.query('SELECT * FROM user_profiles WHERE user_id = $1', [req.user.userId]);
     const profile = profileResult.rows[0] || {};
     const schemes = await pool.query('SELECT * FROM schemes WHERE is_active = true');
-    const scored = schemes.rows
-      .map(scheme => ({ ...scheme, ...scoreScheme(profile, scheme) }))
-      .filter(s => s.confidence >= 40)
-      .sort((a, b) => b.confidence - a.confidence);
-    res.json(scored.slice(0, 10));
+    const { hybridScore, explainScore } = require('../utils/scoreScheme');
+
+    const scoredPromises = schemes.rows.map(async scheme => {
+      const { confidence, breakdown } = await hybridScore(scheme, profile);
+      const eligibilityReasons = explainScore(scheme, profile);
+      return { ...scheme, confidence, breakdown, eligibilityReasons };
+    });
+
+    let scored = await Promise.all(scoredPromises);
+    scored = scored.filter(s => s.confidence >= 40)
+                   .sort((a, b) => b.confidence - a.confidence)
+                   .slice(0, 10);
+    res.json(scored);
   } catch (e) {
+    console.error('Legacy match error:', e);
     res.status(500).json({ error: 'Failed to match schemes' });
   }
 });

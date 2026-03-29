@@ -8,14 +8,21 @@ const app = express();
 app.use(cors({ origin: ['http://localhost:3000', 'http://127.0.0.1:3000'], credentials: true }));
 app.use(express.json());
 
-// Rate limiting
-const limiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30, message: { error: 'Too many requests, please try again later' } });
-app.use('/api/chat', limiter);
+// Request Logger
+app.use((req, res, next) => {
+  console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${req.url}`);
+  next();
+});
 
 // DB Setup
 const { Pool } = require('pg');
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-module.exports = { pool };
+
+let isMockMode = false;
+module.exports = { 
+  pool,
+  getMockMode: () => isMockMode
+};
 
 // Auto-create tables on startup
 const createTables = async () => {
@@ -97,6 +104,25 @@ const createTables = async () => {
         created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW()
       );
+
+      CREATE EXTENSION IF NOT EXISTS vector;
+
+      CREATE TABLE IF NOT EXISTS scheme_chunks (
+        id SERIAL PRIMARY KEY,
+        scheme_id INTEGER REFERENCES schemes(id) ON DELETE CASCADE,
+        chunk_type VARCHAR(20) NOT NULL,
+        chunk_text TEXT NOT NULL,
+        embedding vector(768),
+        weight FLOAT DEFAULT 1.0,
+        created_at TIMESTAMP DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS scheme_freshness (
+        scheme_id INTEGER PRIMARY KEY REFERENCES schemes(id),
+        last_verified TIMESTAMP DEFAULT NOW(),
+        source_url TEXT,
+        is_active BOOLEAN DEFAULT true
+      );
     `);
     console.log('✅ Database tables ready');
 
@@ -107,8 +133,14 @@ const createTables = async () => {
       await seedSchemes();
       console.log('✅ Schemes seeded');
     }
+
+    // Initialize RAG store after DB is ready
+    const { initRAGStore } = require('./utils/ragStore');
+    setTimeout(() => initRAGStore(pool), 3000);
+
   } catch (err) {
-    console.error('❌ DB init error:', err.message);
+    console.error('⚠️ DB init error, switching to MOCK MODE:', err.message);
+    isMockMode = true;
   }
 };
 
@@ -167,8 +199,49 @@ app.use('/api/bookmarks', require('./routes/bookmarks'));
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', app: 'YojnaAI' }));
 
-const PORT = process.env.PORT || 3001;
-app.listen(PORT, async () => {
-  console.log(`🚀 YojnaAI server running on port ${PORT}`);
-  await createTables();
+// RAG status endpoint
+app.get('/api/rag/status', (req, res) => {
+  const { getRAGStatus } = require('./utils/ragStore');
+  res.json(getRAGStatus());
 });
+
+// RAG reindex endpoint
+app.post('/api/rag/reindex', async (req, res) => {
+  const { reindexRAGStore } = require('./utils/ragStore');
+  reindexRAGStore(pool);
+  res.json({ message: 'Reindexing started in background' });
+});
+
+const gracefulShutdown = async (signal) => {
+  console.log(`\n[${signal}] Received. Shutting down gracefully...`);
+  try {
+    await pool.end();
+    console.log('✅ Database pool closed');
+    process.exit(0);
+  } catch (err) {
+    console.error('❌ Error during shutdown:', err.message);
+    process.exit(1);
+  }
+};
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+const PORT = process.env.PORT || 3001;
+if (require.main === module) {
+  app.listen(PORT, async () => {
+    console.log(`🚀 YojnaAI server running on port ${PORT}`);
+    await createTables();
+    try {
+      const { seedSchemes } = require('./utils/seedData');
+      await seedSchemes(pool);
+      console.log('✅ Scheme database expanded');
+    } catch (sErr) {
+      console.warn('⚠️ Seeding skipped (duplicates or error):', sErr.message);
+    }
+
+    const { refreshAllSchemes } = require("./utils/schemeEnricher");
+    refreshAllSchemes(pool).catch(e => console.warn("[Enricher]", e.message));
+    setInterval(() => refreshAllSchemes(pool), 24 * 60 * 60 * 1000);
+  });
+}
